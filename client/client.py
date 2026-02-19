@@ -69,7 +69,7 @@ def cmd_register(username: str, password: str):
         "username": username,
         "password": password,
         "public_key": serialize_public_key(public_key)
-    }, verifyssl= VERIFY_SSL)
+    }, verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json().get('message') or resp.json().get('error')}")
 
 
@@ -77,7 +77,7 @@ def cmd_login(username: str, password: str):
     resp = requests.post(f"{SERVER_URL}/login", json={
         "username": username,
         "password": password
-    }, verifyssl= VERIFY_SSL)
+    }, verify=VERIFY_SSL)
     if resp.ok:
         token = resp.json()["access_token"]
         _save_session(token, username)
@@ -101,7 +101,7 @@ def cmd_upload(filepath: str):
         "filename": Path(filepath).name,
         "encrypted_data": encrypted_data.hex(),
         "encrypted_file_key": encrypted_file_key
-    }, verifyssl= VERIFY_SSL)
+    }, verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
 
 
@@ -109,7 +109,7 @@ def cmd_download(file_id: int, output_path: str):
     session = _load_session()
     private_key = load_private_key(_private_key_path(session["username"]))
 
-    resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verifyssl= VERIFY_SSL)
+    resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
         print(f"[ERR] {resp.json().get('error')}")
         return
@@ -124,7 +124,7 @@ def cmd_download(file_id: int, output_path: str):
 
 
 def cmd_list():
-    resp = requests.get(f"{SERVER_URL}/files", headers=_headers(),verifyssl= VERIFY_SSL)
+    resp = requests.get(f"{SERVER_URL}/files", headers=_headers(),verify=VERIFY_SSL)
     files = resp.json()
     if not files:
         print("No files accessible.")
@@ -139,7 +139,7 @@ def cmd_grant(file_id: int, target_username: str):
     private_key = load_private_key(_private_key_path(session["username"]))
 
     # Download the file to get its encrypted key
-    resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verifyssl= VERIFY_SSL)
+    resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
         print(f"[ERR] {resp.json().get('error')}")
         return
@@ -162,12 +162,12 @@ def cmd_grant(file_id: int, target_username: str):
     resp = requests.post(f"{SERVER_URL}/files/{file_id}/access", headers=_headers(), json={
         "username": target_username,
         "encrypted_file_key": encrypted_file_key_for_target
-    }, verifyssl= VERIFY_SSL)
+    }, verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
 
 
 def cmd_revoke(file_id: int, target_username: str):
-    resp = requests.delete(f"{SERVER_URL}/files/{file_id}/access/{target_username}", headers=_headers(), verifyssl= VERIFY_SSL)
+    resp = requests.delete(f"{SERVER_URL}/files/{file_id}/access/{target_username}", headers=_headers(), verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
 
 
