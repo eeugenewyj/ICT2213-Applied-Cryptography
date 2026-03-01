@@ -148,7 +148,7 @@ def cmd_grant(file_id: int, target_username: str):
     file_key = decrypt_file_key(data["encrypted_file_key"], private_key)
 
     # Fetch target user's public key from server
-    resp = requests.get(f"{SERVER_URL}/users/{target_username}/public_key", headers=_headers())
+    resp = requests.get(f"{SERVER_URL}/users/{target_username}/public_key", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
         print(f"[ERR] User not found")
         return
