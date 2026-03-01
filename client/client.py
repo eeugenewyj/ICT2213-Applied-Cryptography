@@ -10,6 +10,9 @@ Commands:
   list
   grant <file_id> <username>
   revoke <file_id> <username>
+  delete <file_id>
+  current
+  access <file_id>
 """
 import sys
 import os
@@ -169,7 +172,25 @@ def cmd_grant(file_id: int, target_username: str):
 def cmd_revoke(file_id: int, target_username: str):
     resp = requests.delete(f"{SERVER_URL}/files/{file_id}/access/{target_username}", headers=_headers(), verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
+    
+def cmd_delete(file_id: int):
+    resp = requests.delete(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
+    print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
+    
+def cmd_current():
+    session = _load_session()
+    print(f"Logged in as: {session['username']}")
 
+def cmd_access_list(file_id: int):
+    resp = requests.get(f"{SERVER_URL}/files/{file_id}/access", headers=_headers(), verify=VERIFY_SSL)
+    if not resp.ok:
+        print(f"[ERR] {resp.json().get('error')}")
+        return
+    data = resp.json()
+    print(f"Access list for file [{file_id}] '{data['filename']}':")
+    for user in data["users"]:
+        owner_tag = " [owner]" if user["is_owner"] else ""
+        print(f"  - {user['username']}{owner_tag}")
 
 # ── Entry Point ───────────────────────────────────────────────────────────────
 
@@ -181,6 +202,9 @@ COMMANDS = {
     "list":     (cmd_list,     []),
     "grant":    (cmd_grant,    ["file_id", "username"]),
     "revoke":   (cmd_revoke,   ["file_id", "username"]),
+    "delete":   (cmd_delete,   ["file_id"]),
+    "current":   (cmd_current,   []),
+    "access":   (cmd_access_list, ["file_id"]),
 }
 
 if __name__ == "__main__":

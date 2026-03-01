@@ -190,3 +190,40 @@ def revoke_access(file_id, username):
     db.session.commit()
 
     return jsonify({"message": f"Access revoked for {username}"}), 200
+
+## Delete function 
+@api.route("/files/<int:file_id>", methods=["DELETE"])
+@jwt_required()
+def delete_file(file_id):
+    """Owner deletes a file and all associated access entries."""
+    user_id = int(get_jwt_identity())
+    f = File.query.get(file_id)
+
+    if not f or f.owner_id != user_id:
+        return jsonify({"error": "Only the owner can delete a file"}), 403
+
+    db.session.delete(f)
+    db.session.commit()
+
+    return jsonify({"message": "File deleted"}), 200
+
+## List who has access 
+@api.route("/files/<int:file_id>/access", methods=["GET"])
+@jwt_required()
+def list_access(file_id):
+    """Owner can view which users have access to a file."""
+    user_id = int(get_jwt_identity())
+    f = File.query.get(file_id)
+
+    if not f or f.owner_id != user_id:
+        return jsonify({"error": "Only the owner can view the access list"}), 403
+
+    access_entries = FileAccess.query.filter_by(file_id=file_id).all()
+    users = []
+    for a in access_entries:
+        users.append({
+            "username": a.user.username,
+            "is_owner": a.user_id == f.owner_id
+        })
+
+    return jsonify({"filename": f.filename, "users": users}), 200
