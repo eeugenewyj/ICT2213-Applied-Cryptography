@@ -106,3 +106,34 @@ def decrypt_file(encrypted_data: bytes, file_key: bytes) -> bytes:
     ciphertext = encrypted_data[12:]
     aesgcm = AESGCM(file_key)
     return aesgcm.decrypt(nonce, ciphertext, None)
+
+
+def sign_bytes(private_key, data: bytes) -> str:
+    """Sign arbitrary bytes using RSA-PSS + SHA-256. Returns base64 signature."""
+    signature = private_key.sign(
+        data,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.MAX_LENGTH
+        ),
+        hashes.SHA256()
+    )
+    return base64.b64encode(signature).decode()
+
+
+def verify_signature(public_key, data: bytes, signature_b64: str) -> bool:
+    """Verify RSA-PSS + SHA-256 signature."""
+    try:
+        signature = base64.b64decode(signature_b64)
+        public_key.verify(
+            signature,
+            data,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
+        return True
+    except Exception:
+        return False

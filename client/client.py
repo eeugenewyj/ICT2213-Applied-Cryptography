@@ -7,6 +7,7 @@ Commands:
   login <username> <password>
   upload <filepath>
   download <file_id> <output_path>
+  update <file_id> <filepath>
   list
   grant <file_id> <username>
   revoke <file_id> <username>
@@ -17,13 +18,25 @@ Commands:
 import sys
 import os
 import json
-import requests
+import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
+
+import requests
+
 from .crypto import (
-    generate_rsa_keypair, serialize_public_key,
-    load_private_key, save_private_key,
-    generate_file_key, encrypt_file_key, decrypt_file_key,
-    encrypt_file, decrypt_file
+    generate_rsa_keypair,
+    serialize_public_key,
+    load_private_key,
+    save_private_key,
+    generate_file_key,
+    encrypt_file_key,
+    decrypt_file_key,
+    encrypt_file,
+    decrypt_file,
+    load_public_key_from_pem,
+    sign_bytes,
+    verify_signature,
 )
 
 SERVER_URL = os.environ.get("SERVER_URL", "https://localhost:5443/api")
@@ -56,31 +69,45 @@ def _private_key_path(username: str) -> Path:
     return KEYS_DIR / f"{username}_private.pem"
 
 
-# ── Commands ──────────────────────────────────────────────────────────────────
+def _cipher_hash(encrypted_data: bytes) -> str:
+    return hashlib.sha256(encrypted_data).hexdigest()
+
+
+def _signed_at() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _signature_payload(cipher_hash: str, signed_at: str) -> bytes:
+    return f"{cipher_hash}|{signed_at}".encode()
+
+
+# Commands
 
 def cmd_register(username: str, password: str):
-    # Generate RSA key pair for this user
     private_key, public_key = generate_rsa_keypair()
 
-    # Save private key locally (never sent to server)
     KEYS_DIR.mkdir(exist_ok=True)
     save_private_key(private_key, _private_key_path(username))
     print(f"[+] RSA key pair generated. Private key saved to {_private_key_path(username)}")
 
-    # Register with server, sending only public key
-    resp = requests.post(f"{SERVER_URL}/register", json={
-        "username": username,
-        "password": password,
-        "public_key": serialize_public_key(public_key)
-    }, verify=VERIFY_SSL)
+    resp = requests.post(
+        f"{SERVER_URL}/register",
+        json={
+            "username": username,
+            "password": password,
+            "public_key": serialize_public_key(public_key),
+        },
+        verify=VERIFY_SSL,
+    )
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json().get('message') or resp.json().get('error')}")
 
 
 def cmd_login(username: str, password: str):
-    resp = requests.post(f"{SERVER_URL}/login", json={
-        "username": username,
-        "password": password
-    }, verify=VERIFY_SSL)
+    resp = requests.post(
+        f"{SERVER_URL}/login",
+        json={"username": username, "password": password},
+        verify=VERIFY_SSL,
+    )
     if resp.ok:
         token = resp.json()["access_token"]
         _save_session(token, username)
@@ -94,17 +121,26 @@ def cmd_upload(filepath: str):
     private_key = load_private_key(_private_key_path(session["username"]))
     public_key = private_key.public_key()
 
-    # Read and encrypt the file
     plaintext = Path(filepath).read_bytes()
     file_key = generate_file_key()
     encrypted_data = encrypt_file(plaintext, file_key)
     encrypted_file_key = encrypt_file_key(file_key, public_key)
 
-    resp = requests.post(f"{SERVER_URL}/files", headers=_headers(), json={
-        "filename": Path(filepath).name,
-        "encrypted_data": encrypted_data.hex(),
-        "encrypted_file_key": encrypted_file_key
-    }, verify=VERIFY_SSL)
+    signed_at = _signed_at()
+    signature = sign_bytes(private_key, _signature_payload(_cipher_hash(encrypted_data), signed_at))
+
+    resp = requests.post(
+        f"{SERVER_URL}/files",
+        headers=_headers(),
+        json={
+            "filename": Path(filepath).name,
+            "encrypted_data": encrypted_data.hex(),
+            "encrypted_file_key": encrypted_file_key,
+            "signed_at": signed_at,
+            "signature": signature,
+        },
+        verify=VERIFY_SSL,
+    )
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
 
 
@@ -119,6 +155,33 @@ def cmd_download(file_id: int, output_path: str):
 
     data = resp.json()
     encrypted_data = bytes.fromhex(data["encrypted_data"])
+
+    signed_at = data.get("signed_at")
+    signature = data.get("signature")
+    signer_username = data.get("signer_username")
+
+    if signed_at and signature and signer_username:
+        cipher_hash = _cipher_hash(encrypted_data)
+        if cipher_hash != data.get("cipher_hash"):
+            print("[ERR] Ciphertext hash mismatch from server metadata.")
+            return
+
+        signer_resp = requests.get(
+            f"{SERVER_URL}/users/{signer_username}/public_key",
+            headers=_headers(),
+            verify=VERIFY_SSL,
+        )
+        if not signer_resp.ok:
+            print("[ERR] Could not fetch signer public key.")
+            return
+
+        signer_pk = load_public_key_from_pem(signer_resp.json()["public_key"])
+        payload = _signature_payload(cipher_hash, signed_at)
+        if not verify_signature(signer_pk, payload, signature):
+            print("[ERR] Signature verification failed. File may be tampered.")
+            return
+        print(f"[OK] Signature verified for version {data.get('version_no')} by {signer_username}.")
+
     file_key = decrypt_file_key(data["encrypted_file_key"], private_key)
     plaintext = decrypt_file(encrypted_data, file_key)
 
@@ -126,22 +189,52 @@ def cmd_download(file_id: int, output_path: str):
     print(f"[OK] File saved to {output_path}")
 
 
+def cmd_update(file_id: int, filepath: str):
+    session = _load_session()
+    private_key = load_private_key(_private_key_path(session["username"]))
+
+    download_resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
+    if not download_resp.ok:
+        print(f"[ERR] {download_resp.json().get('error')}")
+        return
+
+    current = download_resp.json()
+    file_key = decrypt_file_key(current["encrypted_file_key"], private_key)
+
+    plaintext = Path(filepath).read_bytes()
+    encrypted_data = encrypt_file(plaintext, file_key)
+    signed_at = _signed_at()
+    signature = sign_bytes(private_key, _signature_payload(_cipher_hash(encrypted_data), signed_at))
+
+    resp = requests.put(
+        f"{SERVER_URL}/files/{file_id}",
+        headers=_headers(),
+        json={
+            "encrypted_data": encrypted_data.hex(),
+            "signed_at": signed_at,
+            "signature": signature,
+        },
+        verify=VERIFY_SSL,
+    )
+    print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
+
+
 def cmd_list():
-    resp = requests.get(f"{SERVER_URL}/files", headers=_headers(),verify=VERIFY_SSL)
+    resp = requests.get(f"{SERVER_URL}/files", headers=_headers(), verify=VERIFY_SSL)
     files = resp.json()
     if not files:
         print("No files accessible.")
         return
     for f in files:
         owner_tag = " [owner]" if f["is_owner"] else ""
-        print(f"  [{f['file_id']}] {f['filename']} — owned by {f['owner']}{owner_tag}")
+        version = f.get("latest_version", 0)
+        print(f"  [{f['file_id']}] {f['filename']} (v{version}) - owned by {f['owner']}{owner_tag}")
 
 
 def cmd_grant(file_id: int, target_username: str):
     session = _load_session()
     private_key = load_private_key(_private_key_path(session["username"]))
 
-    # Download the file to get its encrypted key
     resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
         print(f"[ERR] {resp.json().get('error')}")
@@ -150,36 +243,114 @@ def cmd_grant(file_id: int, target_username: str):
     data = resp.json()
     file_key = decrypt_file_key(data["encrypted_file_key"], private_key)
 
-    # Fetch target user's public key from server
-    resp = requests.get(f"{SERVER_URL}/users/{target_username}/public_key", headers=_headers(), verify=VERIFY_SSL)
+    resp = requests.get(
+        f"{SERVER_URL}/users/{target_username}/public_key",
+        headers=_headers(),
+        verify=VERIFY_SSL,
+    )
     if not resp.ok:
-        print(f"[ERR] User not found")
+        print("[ERR] User not found")
         return
 
-    from .crypto import load_public_key_from_pem
     target_public_key = load_public_key_from_pem(resp.json()["public_key"])
-
-    # Re-encrypt file key with target's public key
     encrypted_file_key_for_target = encrypt_file_key(file_key, target_public_key)
 
-    resp = requests.post(f"{SERVER_URL}/files/{file_id}/access", headers=_headers(), json={
-        "username": target_username,
-        "encrypted_file_key": encrypted_file_key_for_target
-    }, verify=VERIFY_SSL)
+    resp = requests.post(
+        f"{SERVER_URL}/files/{file_id}/access",
+        headers=_headers(),
+        json={"username": target_username, "encrypted_file_key": encrypted_file_key_for_target},
+        verify=VERIFY_SSL,
+    )
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
 
 
 def cmd_revoke(file_id: int, target_username: str):
-    resp = requests.delete(f"{SERVER_URL}/files/{file_id}/access/{target_username}", headers=_headers(), verify=VERIFY_SSL)
+    """
+    Revoke access with key rotation:
+      1) Decrypt current file
+      2) Re-encrypt file with a fresh AES key
+      3) Re-wrap the new AES key for each remaining authorized user
+      4) Submit atomic revoke+rotate request
+    """
+    session = _load_session()
+    owner_username = session["username"]
+    private_key = load_private_key(_private_key_path(owner_username))
+
+    resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
+    if not resp.ok:
+        print(f"[ERR] {resp.json().get('error')}")
+        return
+    current_file = resp.json()
+
+    try:
+        encrypted_data = bytes.fromhex(current_file["encrypted_data"])
+        current_file_key = decrypt_file_key(current_file["encrypted_file_key"], private_key)
+        plaintext = decrypt_file(encrypted_data, current_file_key)
+    except Exception as e:
+        print(f"[ERR] Failed to decrypt current file state: {e}")
+        return
+
+    resp = requests.get(f"{SERVER_URL}/files/{file_id}/access", headers=_headers(), verify=VERIFY_SSL)
+    if not resp.ok:
+        print(f"[ERR] {resp.json().get('error')}")
+        return
+    access_data = resp.json()
+    current_usernames = [u["username"] for u in access_data.get("users", [])]
+
+    if target_username not in current_usernames:
+        print(f"[ERR] User '{target_username}' does not have access.")
+        return
+
+    if target_username == owner_username:
+        print("[ERR] Owner access cannot be revoked.")
+        return
+
+    remaining_usernames = [u for u in current_usernames if u != target_username]
+
+    new_file_key = generate_file_key()
+    new_encrypted_data_bytes = encrypt_file(plaintext, new_file_key)
+
+    encrypted_keys = {}
+    for username in remaining_usernames:
+        pk_resp = requests.get(
+            f"{SERVER_URL}/users/{username}/public_key",
+            headers=_headers(),
+            verify=VERIFY_SSL,
+        )
+        if not pk_resp.ok:
+            print(f"[ERR] Failed to fetch public key for '{username}'")
+            return
+
+        public_key = load_public_key_from_pem(pk_resp.json()["public_key"])
+        encrypted_keys[username] = encrypt_file_key(new_file_key, public_key)
+
+    signed_at = _signed_at()
+    signature = sign_bytes(private_key, _signature_payload(_cipher_hash(new_encrypted_data_bytes), signed_at))
+
+    resp = requests.post(
+        f"{SERVER_URL}/files/{file_id}/revoke_rotate",
+        headers=_headers(),
+        json={
+            "username": target_username,
+            "encrypted_data": new_encrypted_data_bytes.hex(),
+            "encrypted_keys": encrypted_keys,
+            "signed_at": signed_at,
+            "signature": signature,
+        },
+        verify=VERIFY_SSL,
+    )
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
-    
+
+
 def cmd_delete(file_id: int):
     resp = requests.delete(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
-    
+
+
 def cmd_current():
     session = _load_session()
     print(f"Logged in as: {session['username']}")
+
 
 def cmd_access_list(file_id: int):
     resp = requests.get(f"{SERVER_URL}/files/{file_id}/access", headers=_headers(), verify=VERIFY_SSL)
@@ -192,19 +363,19 @@ def cmd_access_list(file_id: int):
         owner_tag = " [owner]" if user["is_owner"] else ""
         print(f"  - {user['username']}{owner_tag}")
 
-# ── Entry Point ───────────────────────────────────────────────────────────────
 
 COMMANDS = {
     "register": (cmd_register, ["username", "password"]),
-    "login":    (cmd_login,    ["username", "password"]),
-    "upload":   (cmd_upload,   ["filepath"]),
+    "login": (cmd_login, ["username", "password"]),
+    "upload": (cmd_upload, ["filepath"]),
     "download": (cmd_download, ["file_id", "output_path"]),
-    "list":     (cmd_list,     []),
-    "grant":    (cmd_grant,    ["file_id", "username"]),
-    "revoke":   (cmd_revoke,   ["file_id", "username"]),
-    "delete":   (cmd_delete,   ["file_id"]),
-    "current":   (cmd_current,   []),
-    "access":   (cmd_access_list, ["file_id"]),
+    "update": (cmd_update, ["file_id", "filepath"]),
+    "list": (cmd_list, []),
+    "grant": (cmd_grant, ["file_id", "username"]),
+    "revoke": (cmd_revoke, ["file_id", "username"]),
+    "delete": (cmd_delete, ["file_id"]),
+    "current": (cmd_current, []),
+    "access": (cmd_access_list, ["file_id"]),
 }
 
 if __name__ == "__main__":
