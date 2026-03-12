@@ -22,6 +22,7 @@ import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 
+import getpass
 import requests
 
 from .crypto import (
@@ -68,6 +69,14 @@ def _headers() -> dict:
 def _private_key_path(username: str) -> Path:
     return KEYS_DIR / f"{username}_private.pem"
 
+def _load_private_key_interactive(username: str):
+    passphrase = getpass.getpass("Enter your private key passphrase: ").encode()
+    try:
+        return load_private_key(_private_key_path(username), password=passphrase)
+    except Exception:
+        print("[ERR] Wrong passphrase or corrupted key.")
+        sys.exit(1)
+
 
 def _cipher_hash(encrypted_data: bytes) -> str:
     return hashlib.sha256(encrypted_data).hexdigest()
@@ -87,7 +96,8 @@ def cmd_register(username: str, password: str):
     private_key, public_key = generate_rsa_keypair()
 
     KEYS_DIR.mkdir(exist_ok=True)
-    save_private_key(private_key, _private_key_path(username))
+    passphrase = getpass.getpass("Set a passphrase to protect your private key: ").encode()
+    save_private_key(private_key, _private_key_path(username), password=passphrase) 
     print(f"[+] RSA key pair generated. Private key saved to {_private_key_path(username)}")
 
     resp = requests.post(
@@ -118,7 +128,7 @@ def cmd_login(username: str, password: str):
 
 def cmd_upload(filepath: str):
     session = _load_session()
-    private_key = load_private_key(_private_key_path(session["username"]))
+    private_key = _load_private_key_interactive(session["username"])
     public_key = private_key.public_key()
 
     plaintext = Path(filepath).read_bytes()
@@ -146,7 +156,7 @@ def cmd_upload(filepath: str):
 
 def cmd_download(file_id: int, output_path: str):
     session = _load_session()
-    private_key = load_private_key(_private_key_path(session["username"]))
+    private_key = _load_private_key_interactive(session["username"])
 
     resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
@@ -191,7 +201,8 @@ def cmd_download(file_id: int, output_path: str):
 
 def cmd_update(file_id: int, filepath: str):
     session = _load_session()
-    private_key = load_private_key(_private_key_path(session["username"]))
+    private_key = _load_private_key_interactive(session["username"])
+    
 
     download_resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not download_resp.ok:
