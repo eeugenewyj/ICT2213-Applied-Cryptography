@@ -24,6 +24,7 @@ from pathlib import Path
 
 import getpass
 import requests
+import urllib3
 
 from .crypto import (
     generate_rsa_keypair,
@@ -46,6 +47,7 @@ VERIFY_SSL = os.environ.get("VERIFY_SSL", "false").lower() != "false"
 KEYS_DIR = Path.home() / ".secure_fileshare"
 SESSION_FILE = KEYS_DIR / "session.json"
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 def _save_session(token: str, username: str):
     KEYS_DIR.mkdir(exist_ok=True)
@@ -244,7 +246,7 @@ def cmd_list():
 
 def cmd_grant(file_id: int, target_username: str):
     session = _load_session()
-    private_key = load_private_key(_private_key_path(session["username"]))
+    private_key = _load_private_key_interactive(session["username"])
 
     resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
@@ -285,7 +287,7 @@ def cmd_revoke(file_id: int, target_username: str):
     """
     session = _load_session()
     owner_username = session["username"]
-    private_key = load_private_key(_private_key_path(owner_username))
+    private_key = _load_private_key_interactive(owner_username)
 
     resp = requests.get(f"{SERVER_URL}/files/{file_id}", headers=_headers(), verify=VERIFY_SSL)
     if not resp.ok:
