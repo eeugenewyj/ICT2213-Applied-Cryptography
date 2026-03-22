@@ -9,8 +9,7 @@ A platform for secure, encrypted file sharing with encryption-based access contr
 - **RSA-PSS (SHA-256)** — Files are signed on upload and every update, covering a hash of the ciphertext and a timestamp. The server verifies signatures before storing.
 - **Argon2id** — Password hashing.
 - **JWT** — Session authentication between client and server.
-
-The server **never** sees plaintext file content or plaintext file keys. Even with full database access, an attacker only obtains ciphertext.
+- **TLS (HTTPS)** — All client-server communication is encrypted in transit.
 
 ## Project Structure
 
@@ -30,7 +29,8 @@ secure-fileshare/
 │   └── crypto.py             # All encryption/decryption lives here
 ├── demo/
 │   └── verify_encryption.py  # Inspect raw DB contents to confirm encryption
-├── .env                      # Environment credentials (never committed)
+├── certs/                    # TLS certificates (not committed)
+├── .env                      # Environment credentials (not committed)
 └── .gitignore
 ```
 
@@ -39,27 +39,55 @@ secure-fileshare/
 ### 1. Prerequisites
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows/Mac) or Docker Engine (Linux)
 - Python 3.12+ (for the client)
+- OpenSSL (for generating TLS certificates)
 
 ### 2. Clone and configure
+
 ```bash
 git clone <your-repo-url>
 cd secure-fileshare
-cp .env.example .env   # fill in DB_USER, DB_PASSWORD, DB_NAME, SECRET_KEY
 ```
 
-### 3. Start the server
+Create a `.env` file in the project root with the following variables:
+
+```
+DB_USER=your_db_user
+DB_PASSWORD=your_db_password
+DB_NAME=your_db_name
+SECRET_KEY=your_secret_key
+FLASK_ENV=development
+
+Required credentials to put in .env have been submitted alongside project files
+```
+
+### 3. Generate TLS certificates
+
+The server runs over HTTPS using self-signed certificates. Generate them before starting:
+
+```bash
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 -keyout certs/key.pem -out certs/cert.pem -days 365 -nodes -subj "/CN=localhost"
+```
+
+### 4. Start the server
+
 ```bash
 docker compose up --build
 ```
-Server runs at `https://localhost:5443` (TLS — place your certs in `certs/`)
 
-### 4. Install client dependencies
+The server will be available at `https://localhost:5443`. The PostgreSQL database is exposed on host port `5433`.
+
+### 5. Install client dependencies
+
+From the project root:
+
 ```bash
-cd client
-pip install -r requirements.txt
+pip install -r client/requirements.txt
 ```
 
-### 5. Use the client
+### 6. Use the client
+
+All client commands are run from the **project root** using `python -m client.client`:
 
 ```bash
 # Register (generates RSA key pair locally, prompts for a passphrase)
@@ -96,6 +124,8 @@ python -m client.client access 1
 python -m client.client delete 1
 ```
 
+> **Note:** The client defaults to `VERIFY_SSL=false` since the server uses self-signed certificates. This can be changed by setting the `VERIFY_SSL` environment variable.
+
 ## Key Management
 
 Private keys are stored in `~/.secure_fileshare/<username>_private.pem`, encrypted with your passphrase. They are **never** sent to the server or committed to the repository.
@@ -105,10 +135,7 @@ Private keys are stored in `~/.secure_fileshare/<username>_private.pem`, encrypt
 Run the demo script to inspect raw database contents and confirm that all stored values are ciphertext:
 
 ```bash
-cd demo
-python verify_encryption.py
+python demo/verify_encryption.py
 ```
 
-## Team Collaboration
-
-Each team member clones the repo and runs `docker compose up` to get a local server. The `.env` file and all `*.pem` / `*.key` / `*.p12` files are excluded from version control via `.gitignore`.
+> **Note:** The PostgreSQL container is mapped to host port `5433`. Ensure the demo script connects to the correct port, and that your `.env` file is present so the script can read the database credentials.
