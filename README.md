@@ -57,7 +57,7 @@ DB_NAME=your_db_name
 SECRET_KEY=your_secret_key
 FLASK_ENV=development
 
-Required credentials to put in .env have been submitted alongside project files
+Required credentials to put in test.env have been submitted alongside project files
 ```
 
 ### 3. Generate TLS certificates
