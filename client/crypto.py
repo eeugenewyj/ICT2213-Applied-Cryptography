@@ -40,12 +40,11 @@ def load_public_key_from_pem(pem: str):
 
 
 def save_private_key(private_key, path: str, password: bytes = None):
-    """Save RSA private key to file, optionally password-protected."""
-    encryption = (
-        serialization.BestAvailableEncryption(password)
-        if password else serialization.NoEncryption()
-    )
-    with open(path, "wb") as f:
+    """Save an encrypted RSA private key without replacing an existing file."""
+    if not password:
+        raise ValueError("A nonempty private-key passphrase is required")
+    encryption = serialization.BestAvailableEncryption(password)
+    with open(path, "xb") as f:
         f.write(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,

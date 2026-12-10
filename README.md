@@ -66,7 +66,7 @@ The server runs over HTTPS using self-signed certificates. Generate them before 
 
 ```bash
 mkdir -p certs
-openssl req -x509 -newkey rsa:2048 -keyout certs/key.pem -out certs/cert.pem -days 365 -nodes -subj "/CN=localhost"
+openssl req -x509 -newkey rsa:2048 -keyout certs/key.pem -out certs/cert.pem -days 365 -nodes -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"
 ```
 
 ### 4. Start the server
@@ -86,6 +86,14 @@ pip install -r client/requirements.txt
 ```
 
 ### 6. Use the client
+
+The client verifies the server certificate by default. For the self-signed localhost certificate generated above, set `VERIFY_SSL` to its path before running client commands:
+
+```bash
+export VERIFY_SSL=certs/cert.pem
+```
+
+In PowerShell, use `$env:VERIFY_SSL = "certs/cert.pem"` instead. Keep certificate verification enabled when using another server; set `VERIFY_SSL` to a trusted CA bundle if needed.
 
 All client commands are run from the **project root** using `python -m client.client`:
 
@@ -124,7 +132,9 @@ python -m client.client access 1
 python -m client.client delete 1
 ```
 
-> **Note:** The client defaults to `VERIFY_SSL=false` since the server uses self-signed certificates. This can be changed by setting the `VERIFY_SSL` environment variable.
+If a file changes while an update, grant, or revoke is being prepared, the server returns `409`; fetch the current file and retry the command.
+
+Files uploaded before signed version records were added cannot be verified by the current client. Recover them from a trusted copy and re-upload them with the current client.
 
 ## Key Management
 
@@ -132,10 +142,18 @@ Private keys are stored in `~/.secure_fileshare/<username>_private.pem`, encrypt
 
 ## Verifying Encryption
 
-Run the demo script to inspect raw database contents and confirm that all stored values are ciphertext:
+Install `server/requirements.txt` on the host, then run the demo script to inspect raw database contents and confirm that all stored values are ciphertext:
 
 ```bash
 python demo/verify_encryption.py
 ```
 
-> **Note:** The PostgreSQL container is mapped to host port `5433`. Ensure the demo script connects to the correct port, and that your `.env` file is present so the script can read the database credentials.
+The demo script connects to host port `5433` by default. Set `DB_PORT` if you changed the Docker mapping, and keep your `.env` file present for the database credentials.
+
+## Tests
+
+After installing the server and client dependencies, run the security regression tests from the project root:
+
+```bash
+python -m unittest discover -s tests
+```

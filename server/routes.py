@@ -20,6 +20,16 @@ def _latest_version(file_id: int):
     return FileVersion.query.filter_by(file_id=file_id).order_by(FileVersion.version_no.desc()).first()
 
 
+def _checked_version(file_id: int, data: dict):
+    expected = data.get("expected_version_no")
+    if type(expected) is not int or expected < 1:
+        return None, (jsonify({"error": "A valid expected_version_no is required"}), 400)
+    latest = _latest_version(file_id)
+    if not latest or latest.version_no != expected:
+        return None, (jsonify({"error": "File changed; fetch the latest version and retry"}), 409)
+    return latest, None
+
+
 def register_routes(app):
     jwt = JWTManager(app)
     app.register_blueprint(api, url_prefix="/api")
@@ -172,9 +182,10 @@ def download_file(file_id):
 def update_file(file_id):
     """Update file content with per-version signature verification."""
     user_id = int(get_jwt_identity())
+    f = File.query.filter_by(id=file_id).with_for_update().first()
     access = FileAccess.query.filter_by(file_id=file_id, user_id=user_id).first()
 
-    if not access:
+    if not f or not access:
         return jsonify({"error": "Access denied"}), 403
 
     data = request.get_json() or {}
@@ -184,6 +195,10 @@ def update_file(file_id):
 
     if not all([encrypted_data_hex, signature, signed_at]):
         return jsonify({"error": "Missing fields"}), 400
+
+    latest, error = _checked_version(file_id, data)
+    if error:
+        return error
 
     try:
         encrypted_data = bytes.fromhex(encrypted_data_hex)
@@ -195,9 +210,7 @@ def update_file(file_id):
     if not verify_signature(load_public_key_from_pem(signer.public_key), payload, signature):
         return jsonify({"error": "Invalid signature"}), 400
 
-    f = access.file
-    latest = _latest_version(file_id)
-    next_version_no = (latest.version_no + 1) if latest else 1
+    next_version_no = latest.version_no + 1
     f.encrypted_data = encrypted_data
 
     version = FileVersion(
@@ -220,14 +233,21 @@ def update_file(file_id):
 def grant_access(file_id):
     """Owner grants another user access by providing the AES key encrypted with their public key."""
     user_id = int(get_jwt_identity())
-    f = File.query.get(file_id)
+    f = File.query.filter_by(id=file_id).with_for_update().first()
 
     if not f or f.owner_id != user_id:
         return jsonify({"error": "Only the owner can grant access"}), 403
 
-    data = request.get_json()
+    data = request.get_json() or {}
     target_username = data.get("username")
     encrypted_file_key = data.get("encrypted_file_key")  # AES key encrypted with target's public key
+
+    if not target_username or not encrypted_file_key:
+        return jsonify({"error": "Missing fields"}), 400
+
+    _, error = _checked_version(file_id, data)
+    if error:
+        return error
 
     target = User.query.filter_by(username=target_username).first()
     if not target:
@@ -244,30 +264,6 @@ def grant_access(file_id):
     return jsonify({"message": f"Access granted to {target_username}"}), 200
 
 
-@api.route("/files/<int:file_id>/access/<username>", methods=["DELETE"])
-@jwt_required()
-def revoke_access(file_id, username):
-    """Owner revokes a user's access."""
-    user_id = int(get_jwt_identity())
-    f = File.query.get(file_id)
-
-    if not f or f.owner_id != user_id:
-        return jsonify({"error": "Only the owner can revoke access"}), 403
-
-    target = User.query.filter_by(username=username).first()
-    if not target:
-        return jsonify({"error": "User not found"}), 404
-
-    access = FileAccess.query.filter_by(file_id=file_id, user_id=target.id).first()
-    if not access:
-        return jsonify({"error": "User does not have access"}), 404
-
-    db.session.delete(access)
-    db.session.commit()
-
-    return jsonify({"message": f"Access revoked for {username}"}), 200
-
-
 @api.route("/files/<int:file_id>/revoke_rotate", methods=["POST"])
 @jwt_required()
 def revoke_access_with_rotation(file_id):
@@ -279,7 +275,7 @@ def revoke_access_with_rotation(file_id):
       - signature metadata for this new version
     """
     user_id = int(get_jwt_identity())
-    f = File.query.get(file_id)
+    f = File.query.filter_by(id=file_id).with_for_update().first()
 
     if not f or f.owner_id != user_id:
         return jsonify({"error": "Only the owner can revoke access"}), 403
@@ -293,6 +289,10 @@ def revoke_access_with_rotation(file_id):
 
     if not target_username or not encrypted_data_hex or not isinstance(encrypted_keys, dict) or not signature or not signed_at:
         return jsonify({"error": "Missing fields"}), 400
+
+    latest, error = _checked_version(file_id, data)
+    if error:
+        return error
 
     target = User.query.filter_by(username=target_username).first()
     if not target:
@@ -332,8 +332,7 @@ def revoke_access_with_rotation(file_id):
     if not verify_signature(load_public_key_from_pem(owner.public_key), payload, signature):
         return jsonify({"error": "Invalid signature"}), 400
 
-    latest = _latest_version(file_id)
-    next_version_no = (latest.version_no + 1) if latest else 1
+    next_version_no = latest.version_no + 1
 
     f.encrypted_data = new_encrypted_data
     db.session.delete(target_access)
