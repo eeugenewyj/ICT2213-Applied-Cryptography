@@ -19,12 +19,12 @@ import sys
 import os
 import json
 import hashlib
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import getpass
 import requests
-import urllib3
 
 from .crypto import (
     generate_rsa_keypair,
@@ -42,12 +42,11 @@ from .crypto import (
 )
 
 SERVER_URL = os.environ.get("SERVER_URL", "https://localhost:5443/api")
-VERIFY_SSL = os.environ.get("VERIFY_SSL", "false").lower() != "false"
+_ssl_setting = os.environ.get("VERIFY_SSL", "true")
+VERIFY_SSL = _ssl_setting.lower() == "true" if _ssl_setting.lower() in ("true", "false") else _ssl_setting
 
 KEYS_DIR = Path.home() / ".secure_fileshare"
 SESSION_FILE = KEYS_DIR / "session.json"
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 def _save_session(token: str, username: str):
     KEYS_DIR.mkdir(exist_ok=True)
@@ -92,25 +91,89 @@ def _signature_payload(cipher_hash: str, signed_at: str) -> bytes:
     return f"{cipher_hash}|{signed_at}".encode()
 
 
+def _verified_file_response(data: dict):
+    required = ("encrypted_data", "encrypted_file_key", "cipher_hash", "signed_at", "signature", "signer_username")
+    if any(not data.get(field) for field in required) or type(data.get("version_no")) is not int or data["version_no"] < 1:
+        print("[ERR] File response is missing required signature metadata.")
+        return None
+
+    try:
+        encrypted_data = bytes.fromhex(data["encrypted_data"])
+    except (TypeError, ValueError):
+        print("[ERR] Invalid ciphertext in file response.")
+        return None
+
+    cipher_hash = _cipher_hash(encrypted_data)
+    if cipher_hash != data["cipher_hash"]:
+        print("[ERR] Ciphertext hash mismatch from server metadata.")
+        return None
+
+    signer_resp = requests.get(
+        f"{SERVER_URL}/users/{data['signer_username']}/public_key",
+        headers=_headers(),
+        verify=VERIFY_SSL,
+    )
+    if not signer_resp.ok:
+        print("[ERR] Could not fetch signer public key.")
+        return None
+
+    try:
+        signer_pk = load_public_key_from_pem(signer_resp.json()["public_key"])
+    except (KeyError, TypeError, ValueError):
+        print("[ERR] Invalid signer public key.")
+        return None
+    payload = _signature_payload(cipher_hash, data["signed_at"])
+    if not verify_signature(signer_pk, payload, data["signature"]):
+        print("[ERR] Signature verification failed. File may be tampered.")
+        return None
+
+    print(f"[OK] Signature verified for version {data['version_no']} by {data['signer_username']}.")
+    return encrypted_data
+
+
 # Commands
 
 def cmd_register(username: str, password: str):
-    private_key, public_key = generate_rsa_keypair()
-
     KEYS_DIR.mkdir(exist_ok=True)
-    passphrase = getpass.getpass("Set a passphrase to protect your private key: ").encode()
-    save_private_key(private_key, _private_key_path(username), password=passphrase) 
-    print(f"[+] RSA key pair generated. Private key saved to {_private_key_path(username)}")
+    key_path = _private_key_path(username)
+    if key_path.exists():
+        print(f"[ERR] Private key already exists at {key_path}; registration stopped.")
+        return
 
-    resp = requests.post(
-        f"{SERVER_URL}/register",
-        json={
-            "username": username,
-            "password": password,
-            "public_key": serialize_public_key(public_key),
-        },
-        verify=VERIFY_SSL,
-    )
+    passphrase = getpass.getpass("Set a passphrase to protect your private key: ").encode()
+    if not passphrase:
+        print("[ERR] Private key passphrase cannot be empty.")
+        return
+
+    private_key, public_key = generate_rsa_keypair()
+    pending_path = KEYS_DIR / f".{username}.{uuid.uuid4().hex}.pending"
+    save_private_key(private_key, pending_path, password=passphrase)
+
+    try:
+        resp = requests.post(
+            f"{SERVER_URL}/register",
+            json={
+                "username": username,
+                "password": password,
+                "public_key": serialize_public_key(public_key),
+            },
+            verify=VERIFY_SSL,
+        )
+    except requests.RequestException:
+        print(f"[ERR] Registration outcome unknown. Private key retained at {pending_path}.")
+        return
+
+    if resp.ok:
+        try:
+            os.link(pending_path, key_path)
+        except OSError as exc:
+            print(f"[ERR] Account registered, but private key could not be placed at {key_path}: {exc}")
+            print(f"[ERR] Recover the encrypted private key from {pending_path}.")
+            return
+        pending_path.unlink()
+        print(f"[+] RSA key pair generated. Private key saved to {key_path}")
+    else:
+        pending_path.unlink()
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json().get('message') or resp.json().get('error')}")
 
 
@@ -166,33 +229,9 @@ def cmd_download(file_id: int, output_path: str):
         return
 
     data = resp.json()
-    encrypted_data = bytes.fromhex(data["encrypted_data"])
-
-    signed_at = data.get("signed_at")
-    signature = data.get("signature")
-    signer_username = data.get("signer_username")
-
-    if signed_at and signature and signer_username:
-        cipher_hash = _cipher_hash(encrypted_data)
-        if cipher_hash != data.get("cipher_hash"):
-            print("[ERR] Ciphertext hash mismatch from server metadata.")
-            return
-
-        signer_resp = requests.get(
-            f"{SERVER_URL}/users/{signer_username}/public_key",
-            headers=_headers(),
-            verify=VERIFY_SSL,
-        )
-        if not signer_resp.ok:
-            print("[ERR] Could not fetch signer public key.")
-            return
-
-        signer_pk = load_public_key_from_pem(signer_resp.json()["public_key"])
-        payload = _signature_payload(cipher_hash, signed_at)
-        if not verify_signature(signer_pk, payload, signature):
-            print("[ERR] Signature verification failed. File may be tampered.")
-            return
-        print(f"[OK] Signature verified for version {data.get('version_no')} by {signer_username}.")
+    encrypted_data = _verified_file_response(data)
+    if encrypted_data is None:
+        return
 
     file_key = decrypt_file_key(data["encrypted_file_key"], private_key)
     plaintext = decrypt_file(encrypted_data, file_key)
@@ -212,6 +251,8 @@ def cmd_update(file_id: int, filepath: str):
         return
 
     current = download_resp.json()
+    if _verified_file_response(current) is None:
+        return
     file_key = decrypt_file_key(current["encrypted_file_key"], private_key)
 
     plaintext = Path(filepath).read_bytes()
@@ -224,6 +265,7 @@ def cmd_update(file_id: int, filepath: str):
         headers=_headers(),
         json={
             "encrypted_data": encrypted_data.hex(),
+            "expected_version_no": current["version_no"],
             "signed_at": signed_at,
             "signature": signature,
         },
@@ -254,6 +296,8 @@ def cmd_grant(file_id: int, target_username: str):
         return
 
     data = resp.json()
+    if _verified_file_response(data) is None:
+        return
     file_key = decrypt_file_key(data["encrypted_file_key"], private_key)
 
     resp = requests.get(
@@ -271,7 +315,11 @@ def cmd_grant(file_id: int, target_username: str):
     resp = requests.post(
         f"{SERVER_URL}/files/{file_id}/access",
         headers=_headers(),
-        json={"username": target_username, "encrypted_file_key": encrypted_file_key_for_target},
+        json={
+            "username": target_username,
+            "encrypted_file_key": encrypted_file_key_for_target,
+            "expected_version_no": data["version_no"],
+        },
         verify=VERIFY_SSL,
     )
     print(f"[{'OK' if resp.ok else 'ERR'}] {resp.json()}")
@@ -294,9 +342,11 @@ def cmd_revoke(file_id: int, target_username: str):
         print(f"[ERR] {resp.json().get('error')}")
         return
     current_file = resp.json()
+    encrypted_data = _verified_file_response(current_file)
+    if encrypted_data is None:
+        return
 
     try:
-        encrypted_data = bytes.fromhex(current_file["encrypted_data"])
         current_file_key = decrypt_file_key(current_file["encrypted_file_key"], private_key)
         plaintext = decrypt_file(encrypted_data, current_file_key)
     except Exception as e:
@@ -346,6 +396,7 @@ def cmd_revoke(file_id: int, target_username: str):
         json={
             "username": target_username,
             "encrypted_data": new_encrypted_data_bytes.hex(),
+            "expected_version_no": current_file["version_no"],
             "encrypted_keys": encrypted_keys,
             "signed_at": signed_at,
             "signature": signature,
